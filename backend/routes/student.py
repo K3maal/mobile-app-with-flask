@@ -1,15 +1,49 @@
 from flask import Blueprint, request, jsonify
+from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 from database import get_db
 
 student_bp = Blueprint("student", __name__)
 
 
-@student_bp.route("/api/student/projects", methods=["GET"])
-def get_projects():
-    student_id = request.args.get("student_id")
+def current_user_id():
+    # the user id comes from the token (set at login), never from the request
+    return int(get_jwt_identity())
 
-    if not student_id:
-        return jsonify({"error": "student_id is required"}), 400
+
+def is_student():
+    return get_jwt().get("rol") == "student"
+
+
+def check_project_access(conn, project_id, allow_docent=False):
+    """Return (project, None) when allowed, or (None, error_response) when not."""
+    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+    if not project:
+        return None, (jsonify({"error": "Project not found"}), 404)
+
+    # a docent may look at any project (only where allow_docent=True)
+    if allow_docent and get_jwt().get("rol") == "docent":
+        return project, None
+
+    # a student may only touch his own projects
+    if not is_student() or project["student_id"] != current_user_id():
+        return None, (jsonify({"error": "Geen toegang"}), 403)
+
+    return project, None
+
+
+@student_bp.route("/api/student/projects", methods=["GET"])
+@jwt_required()
+def get_projects():
+    if not is_student():
+        return jsonify({"error": "Geen toegang"}), 403
+
+    student_id = current_user_id()
+
+    # the frontend still sends ?student_id=...; it must be your own id
+    asked_id = request.args.get("student_id")
+    if asked_id is not None and asked_id != str(student_id):
+        return jsonify({"error": "Geen toegang"}), 403
 
     conn = get_db()
 
@@ -22,17 +56,22 @@ def get_projects():
 
 
 @student_bp.route("/api/student/projects", methods=["POST"])
+@jwt_required()
 def create_project():
+    if not is_student():
+        return jsonify({"error": "Geen toegang"}), 403
+
     data = request.get_json()
 
-    student_id = data.get("student_id")
+    # always use the id from the token, ignore any student_id in the body
+    student_id = current_user_id()
     onderwerp = data.get("onderwerp")
     leerdoelen = data.get("leerdoelen")
     startdatum = data.get("startdatum")
     einddatum = data.get("einddatum")
 
-    if not student_id or not onderwerp:
-        return jsonify({"error": "student_id and onderwerp are required"}), 400
+    if not onderwerp:
+        return jsonify({"error": "onderwerp is required"}), 400
 
     conn = get_db()
 
@@ -66,13 +105,14 @@ def create_project():
 
 
 @student_bp.route("/api/student/projects/<int:project_id>", methods=["GET"])
+@jwt_required()
 def get_project(project_id):
     conn = get_db()
 
-    project = conn.execute(
-        "SELECT * FROM projects WHERE id = ?",
-        (project_id,)
-    ).fetchone()
+    project, error = check_project_access(conn, project_id, allow_docent=True)
+    if error:
+        conn.close()
+        return error
 
     work = conn.execute(
         "SELECT * FROM work_processes WHERE project_id = ?",
@@ -81,9 +121,6 @@ def get_project(project_id):
 
     conn.close()
 
-    if not project:
-        return jsonify({"error": "Project not found"}), 404
-
     return jsonify({
         "project": dict(project),
         "work_processes": dict(work) if work else {}
@@ -91,8 +128,15 @@ def get_project(project_id):
 
 
 @student_bp.route("/api/student/projects/<int:project_id>/complete", methods=["PUT"])
+@jwt_required()
 def complete_project(project_id):
     conn = get_db()
+
+    project, error = check_project_access(conn, project_id)
+    if error:
+        conn.close()
+        return error
+
     conn.execute(
         "UPDATE projects SET status = 'Completed' WHERE id = ?",
         (project_id,)
@@ -103,46 +147,33 @@ def complete_project(project_id):
 
 
 @student_bp.route("/api/student/projects/<int:project_id>", methods=["PUT"])
+@jwt_required()
 def update_project(project_id):
     data = request.get_json()
 
     conn = get_db()
 
-    conn.execute("""
-        UPDATE projects SET
-            onderwerp = ?,
-            leerdoelen = ?,
-            reflectie = ?,
-            eigen_beoordeling = ?,
-            feed_forward = ?,
-            opmerkingen = ?,
-            startdatum = ?,
-            einddatum = ?
-        WHERE id = ?
-    """, (
-        data.get("onderwerp"),
-        data.get("leerdoelen"),
-        data.get("reflectie"),
-        data.get("eigen_beoordeling"),
-        data.get("feed_forward"),
-        data.get("opmerkingen"),
-        data.get("startdatum"),
-        data.get("einddatum"),
-        project_id
-    ))
+    project, error = check_project_access(conn, project_id)
+    if error:
+        conn.close()
+        return error
 
-    conn.execute("""
-        UPDATE work_processes SET
-            b1_k1_w1 = ?, b1_k1_w2 = ?, b1_k1_w3 = ?,
-            b1_k1_w4 = ?, b1_k1_w5 = ?,
-            b1_k2_w1 = ?, b1_k2_w2 = ?, b1_k2_w3 = ?
-        WHERE project_id = ?
-    """, (
-        data.get("b1_k1_w1", 0), data.get("b1_k1_w2", 0), data.get("b1_k1_w3", 0),
-        data.get("b1_k1_w4", 0), data.get("b1_k1_w5", 0),
-        data.get("b1_k2_w1", 0), data.get("b1_k2_w2", 0), data.get("b1_k2_w3", 0),
-        project_id
-    ))
+    # only update the fields that are really in the request
+    # (the column names come from these fixed lists, never from the user)
+    project_fields = ["onderwerp", "leerdoelen", "reflectie", "eigen_beoordeling",
+                      "feed_forward", "opmerkingen", "startdatum", "einddatum"]
+    work_fields = ["b1_k1_w1", "b1_k1_w2", "b1_k1_w3", "b1_k1_w4", "b1_k1_w5",
+                   "b1_k2_w1", "b1_k2_w2", "b1_k2_w3"]
+
+    for field in project_fields:
+        if field in data:
+            conn.execute(f"UPDATE projects SET {field} = ? WHERE id = ?",
+                         (data[field], project_id))
+
+    for field in work_fields:
+        if field in data:
+            conn.execute(f"UPDATE work_processes SET {field} = ? WHERE project_id = ?",
+                         (1 if data[field] else 0, project_id))
 
     conn.commit()
     conn.close()

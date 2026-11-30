@@ -1,3 +1,4 @@
+from flask_jwt_extended import create_access_token
 from flask import Blueprint, request, jsonify
 from database import get_db
 
@@ -58,8 +59,14 @@ def login():
     if not user:
         return jsonify({"error": "Wrong email or password"}), 401
 
+    token = create_access_token(
+        identity=str(user["id"]),
+        additional_claims={"rol": user["rol"]}
+        )
+    
     return jsonify({
         "message": f"Welcome back, {user['naam']}!",
         "rol": user["rol"],
-        "id": user["id"]
+        "id": user["id"],
+        "access_token": token
     }), 200

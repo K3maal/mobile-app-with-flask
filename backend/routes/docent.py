@@ -1,10 +1,12 @@
 from flask import Blueprint, request, jsonify
 from database import get_db
+from auth_utils import role_required
 
 docent_bp = Blueprint("docent", __name__)
 
 
 @docent_bp.route("/api/docent/projects", methods=["GET"])
+@role_required("docent")
 def get_all_projects():
     conn = get_db()
 
@@ -18,6 +20,7 @@ def get_all_projects():
     return jsonify([dict(p) for p in projects]), 200
 
 @docent_bp.route("/api/docent/students", methods=["GET"])
+@role_required("docent")
 def get_all_students():
     conn = get_db()
 
@@ -30,6 +33,7 @@ def get_all_students():
 
 
 @docent_bp.route("/api/docent/projects/<int:project_id>", methods=["GET"])
+@role_required("docent")
 def get_project(project_id):
     conn = get_db()
 
@@ -46,6 +50,7 @@ def get_project(project_id):
 
 
 @docent_bp.route("/api/docent/projects/<int:project_id>/startup", methods=["PUT"])
+@role_required("docent")
 def startup_decision(project_id):
     data = request.get_json()
     goedgekeurd = data.get("goedgekeurd")  # True or False
@@ -63,6 +68,7 @@ def startup_decision(project_id):
 
 
 @docent_bp.route("/api/docent/projects/<int:project_id>/approve", methods=["PUT"])
+@role_required("docent")
 def approve_project(project_id):
     data = request.get_json(silent=True) or {}
     nakijkdatum = data.get("nakijkdatum")
@@ -71,9 +77,17 @@ def approve_project(project_id):
     conn = get_db()
 
     conn.execute(
-        "UPDATE projects SET status = 'Approved', nakijkdatum = ?, opmerkingen = ? WHERE id = ?",
-        (nakijkdatum, initialen, project_id)
+        "UPDATE projects SET status = 'Approved', nakijkdatum = ? WHERE id = ?",
+        (nakijkdatum, project_id)
     )
+
+    # only write initialen into opmerkingen when they are actually sent,
+    # otherwise the teacher's feedback would be erased
+    if initialen:
+        conn.execute(
+            "UPDATE projects SET opmerkingen = ? WHERE id = ?",
+            (initialen, project_id)
+        )
     conn.commit()
     conn.close()
 
@@ -81,6 +95,7 @@ def approve_project(project_id):
 
 
 @docent_bp.route("/api/docent/projects/<int:project_id>/reject", methods=["PUT"])
+@role_required("docent")
 def reject_project(project_id):
     conn = get_db()
 
@@ -95,6 +110,7 @@ def reject_project(project_id):
 
 
 @docent_bp.route("/api/docent/projects/<int:project_id>/feedback", methods=["POST"])
+@role_required("docent")
 def add_feedback(project_id):
     data = request.get_json()
     feedback = data.get("feedback")
